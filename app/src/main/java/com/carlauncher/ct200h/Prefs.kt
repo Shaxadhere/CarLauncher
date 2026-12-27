@@ -29,12 +29,14 @@ class Prefs(context: Context) {
     var sayTurns by mutableStateOf(sp.getBoolean("sayTurns", true)); private set
     var sayFuel by mutableStateOf(sp.getBoolean("sayFuel", true)); private set
     var tank by mutableStateOf(sp.getFloat("tank", 45f)); private set // litres; 45 is the CT 200h
-    private var chosenFuelUnit by mutableStateOf(FuelUnit.entries.find { it.name == sp.getString("fuelUnit", null) })
-    val fuelUnit get() = chosenFuelUnit ?: if (!mph) FuelUnit.KM_L else if (country == "GB") FuelUnit.MPG_UK else FuelUnit.MPG_US
+    var fuelUnit by mutableStateOf(FuelUnit.entries.find { it.name == sp.getString("fuelUnit", null) } ?: FuelUnit.KM_L); private set
+    var voiceWay by mutableStateOf(VoiceWay.entries.find { it.name == sp.getString("voiceWay", null) } ?: VoiceWay.GUIDANCE); private set
+    /** Which light signals have been seen on and off, see [LightVote]. */
+    var lightsSeen: Set<String> = sp.getStringSet("lightsSeen", emptySet())!!.toSet(); private set
     /** OBD adapter: a Bluetooth address or "wifi:host:port". */
     var obd by mutableStateOf(sp.getString("obd", null)); private set
     var lightSignal by mutableStateOf(sp.getString("lightSignal", null)); private set
-    var pinned by mutableStateOf(sp.getString("pinned", "")!!.split('\n').filter { it.isNotEmpty() }); private set
+    var dock by mutableStateOf(DockList.parse(sp.getString("dock", null))); private set
     var slots by mutableStateOf(Slot.entries.associateWith { sp.getString("slot_${it.name}", null) }); private set
 
     fun updateName(v: String) { name = v.take(14); sp.edit().putString("name", name).apply() }
@@ -58,9 +60,11 @@ class Prefs(context: Context) {
     fun updateSayTurns(v: Boolean) { sayTurns = v; sp.edit().putBoolean("sayTurns", v).apply() }
     fun updateSayFuel(v: Boolean) { sayFuel = v; sp.edit().putBoolean("sayFuel", v).apply() }
     fun updateTank(v: Float) { tank = v.coerceIn(20f, 120f); sp.edit().putFloat("tank", tank).apply() }
-    fun updateFuelUnit(v: FuelUnit) { chosenFuelUnit = v; sp.edit().putString("fuelUnit", v.name).apply() }
+    fun updateFuelUnit(v: FuelUnit) { fuelUnit = v; sp.edit().putString("fuelUnit", v.name).apply() }
+    fun updateVoiceWay(v: VoiceWay) { voiceWay = v; sp.edit().putString("voiceWay", v.name).apply() }
+    fun updateLightsSeen(v: Set<String>) { if (v != lightsSeen) { lightsSeen = v; sp.edit().putStringSet("lightsSeen", v).apply() } }
     fun updateObd(v: String?) { obd = v; sp.edit().putString("obd", v).apply() }
     fun updateLightSignal(v: String?) { lightSignal = v; sp.edit().putString("lightSignal", v).apply() }
-    fun updatePinned(v: List<String>) { pinned = v; sp.edit().putString("pinned", v.joinToString("\n")).apply() }
+    fun updateDock(v: List<String>) { dock = v; sp.edit().putString("dock", v.joinToString("\n")).apply() }
     fun setSlot(slot: Slot, key: String?) { slots = slots + (slot to key); sp.edit().putString("slot_${slot.name}", key).apply() }
 }

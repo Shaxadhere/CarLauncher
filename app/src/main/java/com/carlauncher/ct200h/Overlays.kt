@@ -6,6 +6,10 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -46,9 +50,14 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
-fun Overlays(a: MainActivity) = when (a.overlay) {
-    Overlay.NONE -> Unit
-    Overlay.APPS -> AppDrawer(a)
+fun Overlays(a: MainActivity) {
+    OpenSheet(a)
+    AnimatedVisibility(a.overlay == Overlay.APPS, enter = slideInVertically(tween(320)) { it }, exit = slideOutVertically(tween(240)) { it }) { AppDrawer(a) }
+}
+
+@Composable
+private fun OpenSheet(a: MainActivity) = when (a.overlay) {
+    Overlay.NONE, Overlay.APPS -> Unit
     Overlay.PICK_SLOT -> Sheet(a, "Choose the ${a.slotToPick.title.lowercase()} app") {
         AppGrid(a) { AppTile(it, 60, Modifier.fillMaxWidth()) { a.prefs.setSlot(a.slotToPick, it.key); a.overlay = Overlay.NONE } }
     }
@@ -56,8 +65,10 @@ fun Overlays(a: MainActivity) = when (a.overlay) {
     Overlay.SEARCH -> SearchSheet(a)
     Overlay.BOOKMARK -> BookmarkSheet(a)
     Overlay.CAR -> CarSheet(a)
+    Overlay.REPORT -> ReportSheet(a)
     Overlay.FUEL -> FuelSheet(a)
     Overlay.STATIONS -> StationSheet(a)
+    Overlay.DOCK -> DockSheet(a)
 }
 
 @Composable
@@ -81,11 +92,11 @@ private fun AppDrawer(a: MainActivity) {
     var chosen by remember { mutableStateOf<AppEntry?>(null) }
     Sheet(a, "All apps") {
         val c = chosen
-        if (c == null) Label("Hold an app to pin or uninstall it", 13, color = Muted)
+        if (c == null) Label("Hold an app to add it to the bottom bar or uninstall it", 13, color = Muted)
         else Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
             Label(c.label, 16, weight = FontWeight.Medium)
-            val pinned = a.apps.pinned().any { it.key == c.key }
-            Chip(if (pinned) "Remove from quick apps" else "Add to quick apps", true) { a.apps.togglePin(c); chosen = null }
+            if (a.inDock(c) || !a.dockFull) Chip(if (a.inDock(c)) "Remove from bottom bar" else "Add to bottom bar", true) { a.toggleDock(c); chosen = null }
+            else Chip("Bottom bar is full", false) { a.overlay = Overlay.DOCK }
             Chip("Uninstall", false) { a.apps.uninstall(c); chosen = null }
             Chip("Cancel", false) { chosen = null }
         }
@@ -94,8 +105,8 @@ private fun AppDrawer(a: MainActivity) {
 }
 
 @Composable
-fun Chip(text: String, on: Boolean, onClick: () -> Unit) =
-    Box(Modifier.height(42.dp).background(if (on) Lime else Color(0xFF444444), CircleShape).tap(onClick = onClick).padding(horizontal = 18.dp), Alignment.Center) {
+fun Chip(text: String, on: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) =
+    Box(modifier.height(42.dp).background(if (on) Lime else Color(0xFF444444), CircleShape).tap(onClick = onClick).padding(horizontal = 18.dp), Alignment.Center) {
         Label(text, 14, color = if (on) Ink else White, weight = FontWeight.Medium)
     }
 
@@ -127,6 +138,9 @@ private fun SettingsSheet(a: MainActivity) = Sheet(a, "Settings") {
             Setting("Open when the car starts") { Choice("On", "Off", p.autoOpen) { p.updateAutoOpen(it); if (it && !a.app.canAutoOpen) a.allowAutoOpen() } }
             Setting("Welcome message") { Choice("On", "Off", p.welcome) { p.updateWelcome(it) } }
             Setting("Say it out loud") { Choice("On", "Off", p.speak) { p.updateSpeak(it) } }
+            Label("Voice sound", 16); Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { for (w in VoiceWay.entries) Chip(w.label, p.voiceWay == w) { p.updateVoiceWay(w); a.speaker.say("This is ${a.prefs.name}'s car. If you can hear me, keep this setting.") } }
+            Label("Tap each one and keep the one you can hear", 12, color = Muted)
             Setting("Welcome after parking for") {
                 IconBtn(Icons.Rounded.Remove, "Less") { p.updateParkedMinutes(p.parkedMinutes - 5) }
                 Label("${p.parkedMinutes} min", 18, Modifier.width(68.dp), align = androidx.compose.ui.text.style.TextAlign.Center)
@@ -140,10 +154,9 @@ private fun SettingsSheet(a: MainActivity) = Sheet(a, "Settings") {
             Setting("Say \"Moving left\" and \"right\"") { Choice("On", "Off", p.sayTurns) { p.updateSayTurns(it) } }
             Setting("Low fuel reminders") { Choice("On", "Off", p.sayFuel) { p.updateSayFuel(it) } }
             Setting("Fuel tank size") {
-                val step = p.fuelUnit.litres.toFloat() / 2
-                IconBtn(Icons.Rounded.Remove, "Smaller") { p.updateTank(p.tank - step) }
-                Label(p.fuelUnit.volumeText(p.tank.toDouble()), 18, Modifier.width(84.dp), align = androidx.compose.ui.text.style.TextAlign.Center)
-                IconBtn(Icons.Rounded.Add, "Larger") { p.updateTank(p.tank + step) }
+                IconBtn(Icons.Rounded.Remove, "Smaller") { p.updateTank(p.tank - 1) }
+                Label(litres(p.tank.toDouble()), 18, Modifier.width(84.dp), align = androidx.compose.ui.text.style.TextAlign.Center)
+                IconBtn(Icons.Rounded.Add, "Larger") { p.updateTank(p.tank + 1) }
             }
             Label("Fuel average in", 16); Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { for (x in FuelUnit.entries) Chip(x.label, p.fuelUnit == x) { p.updateFuelUnit(x) } }
@@ -155,15 +168,18 @@ private fun SettingsSheet(a: MainActivity) = Sheet(a, "Settings") {
             }
         }
         Column(Modifier.weight(1f)) {
+            LinkRow("Bottom bar", "Add or remove buttons") { a.overlay = Overlay.DOCK }
             LinkRow("Make this the home screen", if (a.app.isHome) "On" else "Off") { a.requestHome() }
             if (p.autoOpen && !a.app.canAutoOpen) LinkRow("Allow opening when the car starts", "Needed") { a.allowAutoOpen() }
-            LinkRow("Try the welcome message") { a.overlay = Overlay.NONE; a.lifecycleScope.launch { a.greet(6000) } }
-            LinkRow("Car lights and indicators", if (p.obd != null) a.link.status else if (p.lightSignal != null) "Lights only" else "Set up") { a.overlay = Overlay.CAR }
+            LinkRow("Try the welcome message") { a.overlay = Overlay.NONE; a.lifecycleScope.launch { a.app.greet(6000) } }
+            LinkRow("Speech", a.speaker.status) { a.open(Intent("com.android.settings.TTS_SETTINGS"), Intent(Settings.ACTION_SETTINGS)) }
+            LinkRow("Car lights and indicators", if (p.obd != null) a.link.status else if (p.lightSignal != null) "Lights only" else if (a.link.automatic) "Lights found" else "Set up") { a.overlay = Overlay.CAR }
             LinkRow("Music is coming from", a.media.source.ifEmpty { "Nothing playing" }) { if (!a.media.openPlayer()) a.openSlot(Slot.MUSIC) }
             LinkRow("Music and notification access", if (a.media.connected) "On" else "Off") { a.openNotificationAccess() }
             LinkRow("Location access", if (a.drive.hasPermission) "On" else "Off") { a.requestLocation() }
             LinkRow("Wi-Fi") { a.open(Intent(Settings.ACTION_WIFI_SETTINGS), Intent(Settings.ACTION_SETTINGS)) }
             LinkRow("Android settings") { a.open(Intent(Settings.ACTION_SETTINGS)) }
+            LinkRow("Head unit report") { a.overlay = Overlay.REPORT }
             for (s in Slot.entries) LinkRow("${s.title} app", a.apps.forSlot(s)?.label ?: "Not set") { a.pickSlot(s) }
         }
     }
@@ -322,21 +338,24 @@ private fun CarSheet(a: MainActivity) = Sheet(a, "Car lights and indicators") {
             Label("Indicator now: ${when (l.turn) { 1 -> "left"; 2 -> "right"; else -> if (l.status == "Receiving car signals") "off" else "unknown" }}", 18, color = Lime, weight = FontWeight.Medium)
             Spacer(Modifier.height(6.dp))
             Label("Learn from the headlight wire", 18, weight = FontWeight.Medium)
-            Label("Many head units know when the headlights are on. This finds out how yours shows it. Lights only, no indicators.", 14, color = Muted, lines = 3)
+            Label(if (l.automatic && p.lightSignal == null) "Your head unit already reports its lights. Only do this if the line above is wrong." else "Many head units know when the headlights are on. This finds out how yours shows it. No adapter needed.", 14, color = Muted, lines = 3)
             when (step) {
-                0 -> Chip("Start", true) { result = ""; step = 1 }
-                1 -> { Label("Turn the car's headlights OFF and wait 3 seconds.", 16, lines = 2); Chip("They are off", true) { l.learner.lightsOff(); step = 2 } }
-                2 -> { Label("Now turn them ON and wait 3 seconds.", 16, lines = 2); Chip("They are on", true) {
-                    val s = l.learner.lightsOn(); if (s != null) p.updateLightSignal(s)
-                    result = if (s != null) "Learned. Switch the lights off and on to check the line above." else "Nothing changed, so this head unit doesn't share it. Use an OBD adapter instead."; step = 0
+                0 -> Chip("Start", true) { l.learner.prepare(); result = ""; step = 1 }
+                1 -> { Label("Turn the car's headlights OFF and wait 5 seconds.", 16, lines = 2); Chip("They are off", true) { l.learner.lightsOff(); step = 2 } }
+                2 -> { Label("Now turn them ON and wait 5 seconds.", 16, lines = 2); Chip("They are on", true) {
+                    if (l.learner.lightsOn() > 0) step = 3 else { result = FAILED; step = 0 }
+                } }
+                3 -> { Label("Turn them OFF once more and wait 5 seconds.", 16, lines = 2); Chip("They are off again", true) {
+                    val s = l.learner.offAgain(); if (s != null) p.updateLightSignal(s)
+                    result = if (s != null) "Learned. Switch the lights on and off to check the line above." else FAILED; step = 0
                 } }
             }
             if (result.isNotEmpty()) Label(result, 14, color = Muted, lines = 3)
             if (p.lightSignal != null && step == 0) Chip("Forget", false) { p.updateLightSignal(null) }
         }
         Column(Modifier.weight(1f), Arrangement.spacedBy(8.dp)) {
-            Label("OBD adapter: ${l.status}", 18, weight = FontWeight.Medium, lines = 2)
-            Label("An ELM327 adapter in the car's OBD socket can report lights and indicators. The app only listens. Pair it in Bluetooth settings, then choose it here.", 14, color = Muted, lines = 4)
+            Label("Indicators (optional)", 18, weight = FontWeight.Medium, lines = 2)
+            Label("Head units have no wire for the indicators, so those need an ELM327 adapter in the car's OBD socket. Leave this on None if you don't want one. Adapter: ${l.status}", 14, color = Muted, lines = 5)
             fun use(t: String?) { p.updateObd(t); if (t == null) l.stop() else l.start() }
             for (d in l.adapters()) Chip(d.name ?: d.address, p.obd == d.address) { use(d.address) }
             Chip("Wi-Fi adapter", p.obd == WIFI_OBD) { use(WIFI_OBD) }
@@ -344,5 +363,32 @@ private fun CarSheet(a: MainActivity) = Sheet(a, "Car lights and indicators") {
         }
     }
 }
+
+private const val FAILED = "Nothing followed the lights. Open Settings > Head unit report with the lights on, then with them off, and send photos of both."
+
+/** Everything needed to work out how an unknown head unit behaves, on one screen to photograph. No personal data. */
+@Composable
+private fun ReportSheet(a: MainActivity) = Sheet(a, "Head unit report") {
+    var rows by remember { mutableStateOf(emptyList<Pair<String, String>>()) }
+    LaunchedEffect(Unit) { while (true) { rows = a.unitReport(); delay(2000) } }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), Arrangement.spacedBy(6.dp)) {
+        for ((k, v) in rows) Row { Label(k, 14, Modifier.width(150.dp), Muted); Label(v, 14, Modifier.weight(1f), lines = 6) }
+    }
+}
+
+private fun MainActivity.unitReport(): List<Pair<String, String>> = listOf(
+    "App" to runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull().orEmpty(),
+    "Unit" to "${Build.MANUFACTURER} ${Build.MODEL}, ${Build.BOARD}, ${Build.HARDWARE}, Android ${Build.VERSION.RELEASE}",
+    "Firmware" to Build.DISPLAY,
+    "Maker's apps" to HeadUnit.MAKERS.filter { has(it) }.joinToString().ifEmpty { "none known" },
+    "Light signals" to app.unit.lightSignals().entries.joinToString { "${it.key} ${if (it.value) "on" else "off"}" }.ifEmpty { "none known" },
+    "Shared values" to app.unit.fyt.values.toSortedMap().entries.joinToString(" ") { "${it.key}:${it.value}" }.ifEmpty { "none" },
+    "Learned" to (prefs.lightSignal ?: "nothing"),
+    "Lights now" to "${when (link.lightsOn) { true -> "on"; false -> "off"; null -> "unknown" }}${if (link.lightsSure) "" else ", not proven"}",
+) + media.report() + listOf(
+    "Speech" to "${speaker.status}, ${prefs.voiceWay.label.lowercase()}",
+    "Ignition" to app.lastIgnition,
+    "Last route problem" to Net.routeProblem,
+)
 
 private const val WIFI_OBD = "wifi:192.168.0.10:35000" // what nearly every Wi-Fi ELM327 uses

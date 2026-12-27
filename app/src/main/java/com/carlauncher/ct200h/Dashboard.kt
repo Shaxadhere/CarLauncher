@@ -1,12 +1,12 @@
 package com.carlauncher.ct200h
 
-import android.content.Intent
-import android.provider.Settings
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -40,6 +40,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -63,11 +64,6 @@ fun Dashboard(a: MainActivity) = BoxWithConstraints(Modifier.fillMaxSize().backg
                     Column(Modifier.weight(456f).fillMaxHeight(), Arrangement.spacedBy(10.dp)) {
                         GreetingCard(a)
                         QuickCard(a, Modifier.weight(1f))
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Bar(Icons.Rounded.Apps, "ALL APPS") { a.overlay = Overlay.APPS }
-                            Bar(Icons.Rounded.Bluetooth, "BLUETOOTH") { a.open(Intent(Settings.ACTION_BLUETOOTH_SETTINGS), Intent(Settings.ACTION_SETTINGS)) }
-                            Bar(Icons.Outlined.Settings, "SETTINGS") { a.overlay = Overlay.SETTINGS }
-                        }
                     }
                     Centre(a, Modifier.weight(542f).fillMaxHeight())
                     Column(Modifier.weight(456f).fillMaxHeight(), Arrangement.spacedBy(10.dp)) {
@@ -153,44 +149,23 @@ fun Avatar(a: MainActivity, size: Int) {
     }
 }
 
-@Composable
-private fun Bar(icon: ImageVector, text: String, onClick: () -> Unit) =
-    Row(
-        Modifier.fillMaxWidth().height(43.dp).clip(BarShape).background(Brush.horizontalGradient(listOf(Color(0xFF6A6A6A), Color(0xFF2F2F2F)))).tap(BarShape, onClick = onClick).padding(horizontal = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(icon, null, Modifier.size(22.dp), White)
-        Spacer(Modifier.width(18.dp))
-        Label(text, 14, spacing = 1f, weight = FontWeight.Medium)
-    }
-
+/** Trip computer and Fuel, side by side: swipe or tap a name to change. */
 @Composable
 private fun QuickCard(a: MainActivity, modifier: Modifier) = Panel(modifier.fillMaxWidth()) {
-    var tab by remember { mutableIntStateOf(0) }
-    Column(Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 6.dp)) {
-        Row {
-            for ((i, label) in listOf("Quick apps", "Trip computer", "Fuel").withIndex()) {
-                val on = tab == i
-                Row(Modifier.height(38.dp).tap { tab = i }.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+    val pages = rememberPagerState { 2 }
+    val scope = rememberCoroutineScope()
+    Column(Modifier.fillMaxSize().padding(vertical = 6.dp)) {
+        Row(Modifier.padding(horizontal = 10.dp)) {
+            for ((i, label) in listOf("Trip computer", "Fuel").withIndex()) {
+                val on = pages.targetPage == i
+                Row(Modifier.height(42.dp).tap { scope.launch { pages.animateScrollToPage(i) } }.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     if (on) { Box(Modifier.size(6.dp).background(Lime, CircleShape)); Spacer(Modifier.width(6.dp)) }
-                    Label(label, 13, color = if (on) Lime else Muted)
+                    Label(label, 15, color = if (on) Lime else Muted)
                 }
             }
         }
-        if (tab == 1) Trip(a) else if (tab == 2) FuelTab(a) else {
-            val pinned = a.apps.pinned()
-            Column(Modifier.fillMaxSize(), Arrangement.SpaceEvenly) {
-                for (row in 0..1) Row(Modifier.fillMaxWidth()) {
-                    for (col in 0..3) Box(Modifier.weight(1f), Alignment.Center) {
-                        val i = row * 4 + col
-                        if (i < pinned.size) AppTile(pinned[i], 48, onLong = { a.overlay = Overlay.APPS }) { a.apps.launch(pinned[i]) }
-                        else if (i == pinned.size) Column(Modifier.tap(BarShape) { a.overlay = Overlay.APPS }.padding(4.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                            Box(Modifier.size(48.dp).background(Color(0x33000000), CircleShape), Alignment.Center) { Icon(Icons.Rounded.Add, null, tint = Muted) }
-                            Spacer(Modifier.height(4.dp)); Label("Add", 11, color = Muted)
-                        }
-                    }
-                }
-            }
+        HorizontalPager(pages, Modifier.weight(1f).fillMaxWidth(), beyondViewportPageCount = 1) { page ->
+            Box(Modifier.fillMaxSize().padding(horizontal = 10.dp)) { if (page == 0) Trip(a) else FuelTab(a) }
         }
     }
 }
@@ -209,16 +184,11 @@ private fun Trip(a: MainActivity) {
     val mins = d.tripMillis / 60000
     val avg = if (d.tripMillis > 1000) d.tripMeters / (d.tripMillis / 1000f) * k else 0f
     Column(Modifier.fillMaxSize().padding(horizontal = 8.dp), Arrangement.SpaceEvenly) {
-        Row { Stat("Distance", distance(d.tripMeters, a.prefs.mph), Modifier.weight(1f)); Stat("Driving time", "${mins / 60}h ${mins % 60}m", Modifier.weight(1f)) }
+        Column { Label("Distance", 14, color = Muted); Label(distance(d.tripMeters, a.prefs.mph), 44, weight = FontWeight.Medium) }
+        Row { Stat("Driving time", "${mins / 60}h ${mins % 60}m", Modifier.weight(1f)); Stat("Fuel used", "≈ ${litres(d.tripMeters * a.app.fuel.use)}", Modifier.weight(1f)) }
         Row { Stat("Average", "${avg.roundToInt()} $u", Modifier.weight(1f)); Stat("Top speed", "${(d.tripMax * k).roundToInt()} $u", Modifier.weight(1f)) }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            val f = a.app.fuel; val used = d.tripMeters * f.use
-            Stat("Fuel used", "≈ ${a.prefs.fuelUnit.volumeText(used)}", Modifier.weight(1f))
-            Box(Modifier.weight(1f)) {
-                Row(Modifier.height(40.dp).background(Color(0x44000000), CircleShape).tap { d.resetTrip() }.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.RestartAlt, null, Modifier.size(18.dp), Lime); Spacer(Modifier.width(8.dp)); Label("Reset trip", 13)
-                }
-            }
+        Row(Modifier.height(48.dp).background(Color(0x44000000), CircleShape).tap { d.resetTrip() }.padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Rounded.RestartAlt, null, Modifier.size(20.dp), Lime); Spacer(Modifier.width(8.dp)); Label("Reset trip", 15)
         }
     }
 }
@@ -430,23 +400,3 @@ private fun MusicCard(a: MainActivity) = Panel(Modifier.fillMaxWidth().height(90
 }
 
 private fun time(ms: Long) = "${ms / 60000}:${(ms / 1000 % 60).toString().padStart(2, '0')}"
-
-// ---------- dock ----------
-
-@Composable
-private fun Dock(a: MainActivity) = Row(
-    Modifier.fillMaxWidth().height(58.dp).background(Color.Black).padding(horizontal = 40.dp), Arrangement.SpaceBetween, Alignment.CenterVertically,
-) {
-    @Composable fun slot(s: Slot, icon: ImageVector) = IconBtn(icon, s.title, target = 54.dp, size = 27.dp, tint = Color(0xFFD8D8D8), onLong = { a.pickSlot(s) }) { a.openSlot(s) }
-    slot(Slot.NAV, Icons.Rounded.Navigation)
-    slot(Slot.PHONE, Icons.Rounded.Call)
-    slot(Slot.CAMERA, Icons.Rounded.Videocam)
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        IconBtn(Icons.Rounded.Remove, "Volume down", target = 54.dp) { a.media.changeVolume(false) }
-        Column(Modifier.width(58.dp), horizontalAlignment = Alignment.CenterHorizontally) { Label("${a.media.volume}", 24, weight = FontWeight.Medium); Label("volume", 10, color = Muted) }
-        IconBtn(Icons.Rounded.Add, "Volume up", target = 54.dp) { a.media.changeVolume(true) }
-    }
-    slot(Slot.MUSIC, Icons.Rounded.MusicNote)
-    slot(Slot.RADIO, Icons.Rounded.Radio)
-    IconBtn(Icons.Rounded.Apps, "All apps", target = 54.dp, size = 27.dp, tint = Color(0xFFD8D8D8)) { a.overlay = Overlay.APPS }
-}

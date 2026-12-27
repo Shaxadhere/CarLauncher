@@ -47,11 +47,12 @@ object ToyotaFrames {
 }
 
 /**
- * Lights and indicators. Two sources:
+ * Lights and indicators. Three sources:
  *  - an ELM327 OBD adapter, only ever listening ("monitor" mode), never sending to the car;
- *  - the head unit's headlight wire, through whichever system setting its firmware changes (see [Learner]).
+ *  - the head unit's headlight wire, through the signals that known makers use (see [HeadUnit]), found automatically;
+ *  - the same wire on other units, through whatever their software changes (see [Learner]).
  */
-class CarLink(private val context: Context, private val prefs: Prefs) {
+class CarLink(private val context: Context, private val prefs: Prefs, private val unit: HeadUnit) {
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var generation = 0
     private var link: Closeable? = null
@@ -61,13 +62,20 @@ class CarLink(private val context: Context, private val prefs: Prefs) {
     var turn by mutableIntStateOf(0); private set
     private var obdLights by mutableStateOf<Boolean?>(null)
     private var wireLights by mutableStateOf<Boolean?>(null)
-    val lightsOn: Boolean? get() = obdLights ?: wireLights
-    val learner = Learner(context)
+    private var unitLights by mutableStateOf<Boolean?>(null)
+    private val vote = LightVote(prefs.lightsSeen)
+    val lightsOn: Boolean? get() = obdLights ?: wireLights ?: unitLights
+    /** Good enough to give advice on. A signal that has only ever been on might be stuck. */
+    val lightsSure get() = obdLights != null || wireLights != null || vote.proven
+    /** The head unit reports its lights without any setup. */
+    val automatic get() = unitLights != null
+    val learner = Learner(context, unit)
 
     /** Called every second. */
     fun tick() {
         if (turn != 0 && SystemClock.elapsedRealtime() - turnAt > 20_000) turn = 0 // missed the "off" message
         wireLights = prefs.lightSignal?.let { learner.read(it) }
+        unitLights = vote.lights(unit.lightSignals()); prefs.updateLightsSeen(vote.seen)
     }
 
     @SuppressLint("MissingPermission")
@@ -135,23 +143,29 @@ class CarLink(private val context: Context, private val prefs: Prefs) {
     }
 }
 
-/** Finds which system setting follows the headlight wire by comparing them with the lights off and on. */
-class Learner(private val context: Context) {
+/** Finds which value inside the head unit follows the headlight wire, by comparing everything readable with the lights off, on and off again. */
+class Learner(private val context: Context, private val unit: HeadUnit) {
     private var before: Map<String, String> = emptyMap()
+    private var found: List<String> = emptyList()
+
+    /** Asks the unit for everything it shares; the answers take a second or two. */
+    fun prepare() = unit.fyt.follow(FytBus.ALL)
 
     fun lightsOff() { before = snapshot() }
 
-    /** Returns "key=off=on" for the best match, or null when nothing changed. */
-    fun lightsOn(): String? {
+    /** Remembers everything that changed, as "key=off=on". Returns how many. */
+    fun lightsOn(): Int {
         val after = snapshot()
-        val changed = after.filter { (k, v) -> before[k] != null && before[k] != v && IGNORE.none { it in k } }
-        val key = changed.keys.maxByOrNull { k -> HINTS.indexOfFirst { it in k.lowercase() }.let { if (it < 0) 0 else HINTS.size - it } } ?: return null
-        return "$key=${before[key]}=${after[key]}"
+        found = after.filter { (k, v) -> before[k] != v && IGNORE.none { it in k.lowercase() } }.map { (k, v) -> "$k=${before[k] ?: ABSENT}=$v" }
+        return found.size
     }
+
+    /** Of those, the likeliest one that has gone back. Things that changed by chance rarely do. */
+    fun offAgain(): String? = found.filter { read(it) == false }.maxByOrNull { s -> HINTS.indexOfFirst { it in s.substringBefore('=').lowercase() }.let { if (it < 0) 0 else HINTS.size - it } }
 
     fun read(signal: String): Boolean? {
         val (key, off, on) = signal.split('=').takeIf { it.size == 3 } ?: return null
-        val now = value(key) ?: return null
+        val now = value(key) ?: return if (off == ABSENT) false else null
         if (now == on) return true
         if (now == off) return false
         val n = now.toFloatOrNull() ?: return null; val a = off.toFloatOrNull() ?: return null; val b = on.toFloatOrNull() ?: return null
@@ -163,6 +177,8 @@ class Learner(private val context: Context) {
         when (table) {
             "system" -> Settings.System.getString(context.contentResolver, name)
             "global" -> Settings.Global.getString(context.contentResolver, name)
+            "prop" -> HeadUnit.property(name)
+            "fyt" -> name.toInt().let { unit.fyt.follow(listOf(it)); unit.fyt.values[it]?.toString() }
             else -> Settings.Secure.getString(context.contentResolver, name)
         }
     }.getOrNull()
@@ -171,6 +187,8 @@ class Learner(private val context: Context) {
 
     private fun snapshot(): Map<String, String> = buildMap {
         put(UI, uiMode())
+        for ((k, v) in HeadUnit.properties()) if ('=' !in v && '=' !in k && value("prop/$k") == v) put("prop/$k", v)
+        for ((k, v) in unit.fyt.values) put("fyt/$k", "$v")
         for ((table, uri) in listOf("system" to Settings.System.CONTENT_URI, "global" to Settings.Global.CONTENT_URI, "secure" to Settings.Secure.CONTENT_URI)) runCatching {
             context.contentResolver.query(uri, arrayOf("name", "value"), null, null, null)?.use { c -> while (c.moveToNext()) { val k = "$table/${c.getString(0)}"; val v = c.getString(1); if (v != null && '=' !in v && '=' !in k && value(k) == v) put(k, v) } }
         }
@@ -178,7 +196,8 @@ class Learner(private val context: Context) {
 
     private companion object {
         const val UI = "ui_mode"
-        val HINTS = listOf("ill", "headlight", "light", "night", "ui_mode", "brightness")
-        val IGNORE = listOf("volume", "time", "count", "battery", "wifi", "location", "sync")
+        const val ABSENT = "(none)"
+        val HINTS = listOf("headl", "ill", "lamp", "light", "car_mode", "night", "ui_mode", "brightness", "fyt/")
+        val IGNORE = listOf("volume", "time", "count", "battery", "wifi", "location", "sync", "uptime", "logd", "gsm", "net.", "dhcp")
     }
 }

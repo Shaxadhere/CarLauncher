@@ -1,7 +1,13 @@
 package com.carlauncher.ct200h
 
 import android.location.Location
+import android.util.Log
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -31,9 +37,30 @@ class Weather(val celsius: Double, val isDay: Boolean, val humidity: Int, val co
     }
 }
 class Place(val name: String, val detail: String, val lat: Double, val lon: Double, val isStreet: Boolean = false, val kind: String = "")
+/** [points] is empty when the destination is set but no route could be loaded; [meters] is then a straight line. */
 class Route(val place: Place, val points: List<DoubleArray>, val meters: Double, val seconds: Double)
 
-/** Free, keyless services: Open-Meteo, Photon (OpenStreetMap search) and OSRM (routing). */
+/** The routing service answered, and there is no road between the two places. */
+class NoRoute : Exception("no road")
+class HttpError(val code: Int, val body: String) : Exception("HTTP $code")
+
+/** Tries each job in turn, starting the next one when the last fails or is slow. The first success wins. Returns it with its position. */
+suspend fun <T> firstOf(headStartMs: Long, scope: CoroutineScope, jobs: List<suspend () -> T>): Pair<Int, T> {
+    val done = Channel<Pair<Int, Result<T>>>(jobs.size)
+    var started = 0; var failed = 0; var problem: Throwable? = null
+    fun next() { val i = started++; scope.launch { done.send(i to runCatching { jobs[i]() }) } }
+    next()
+    while (true) {
+        val (i, r) = (if (started < jobs.size) withTimeoutOrNull(headStartMs) { done.receive() } else done.receive()) ?: run { next(); null } ?: continue
+        if (r.isSuccess) return i to r.getOrThrow()
+        val e = r.exceptionOrNull()!!
+        if (problem == null || e is NoRoute) problem = e
+        if (++failed == jobs.size) throw problem
+        if (started < jobs.size && failed == started) next()
+    }
+}
+
+/** Free, keyless services: Open-Meteo, Photon (OpenStreetMap search), OSRM and Valhalla (routing). */
 object Net {
     private val NAMEABLE = setOf("amenity", "shop", "tourism", "building", "office", "aeroway", "highway", "railway", "healthcare", "craft", "place")
     private val KINDS = mapOf("airport" to setOf("aerodrome", "international"), "hospital" to setOf("hospital"), "hotel" to setOf("hotel"), "station" to setOf("station", "halt", "bus_station"),
@@ -44,6 +71,7 @@ object Net {
         try {
             c.connectTimeout = 8000; c.readTimeout = 10000
             c.setRequestProperty("User-Agent", "CTLauncher/1.0")
+            if (c.responseCode >= 400) throw HttpError(c.responseCode, c.errorStream?.bufferedReader()?.readText().orEmpty())
             JSONObject(c.inputStream.bufferedReader().readText())
         } finally { c.disconnect() }
     }
@@ -97,11 +125,45 @@ object Net {
             return Place(s("name") ?: street ?: fallback.ifEmpty { return null }, listOfNotNull(street, s("city") ?: s("county"), s("state") ?: s("country")).distinct().joinToString(", "), c.getDouble(1), c.getDouble(0), s("housenumber") == null && (s("name") == null || s("type") == "street" || s("osm_key") == "highway"), s("osm_value").orEmpty())
     }
 
+    private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var best = 0
+    internal var osrmHost = "router.project-osrm.org"
+    /** Why the last route failed, for the head unit report. */
+    var routeProblem = "none"; private set
+
+    /** Two independent servers: a head unit that cannot reach one can often reach the other. The one that worked goes first next time. */
     suspend fun route(from: Location, to: Place): Route {
-        val o = get("https://router.project-osrm.org/route/v1/driving/${f(from.longitude, 5)},${f(from.latitude, 5)};${f(to.lon, 5)},${f(to.lat, 5)}?overview=full&geometries=geojson")
+        val servers = listOf<Pair<String, suspend () -> Route>>("OSRM" to { osrm(from, to) }, "Valhalla" to { valhalla(from, to) })
+        val order = servers.indices.sortedBy { if (it == best) -1 else it }
+        val notes = java.util.Collections.synchronizedList(ArrayList<String>())
+        try {
+            val (i, r) = firstOf(3000, io, order.map { k -> suspend { try { servers[k].second() } catch (e: Exception) { notes += "${servers[k].first}: ${e.javaClass.simpleName} ${e.message.orEmpty().take(80)}"; Log.w("CTLauncher", "Route", e); throw e } } })
+            best = order[i]
+            return r
+        } finally { if (notes.isNotEmpty()) routeProblem = notes.joinToString("; ") }
+    }
+
+    private suspend fun valhalla(from: Location, to: Place): Route {
+        val q = """{"locations":[{"lat":${f(from.latitude, 5)},"lon":${f(from.longitude, 5)}},{"lat":${f(to.lat, 5)},"lon":${f(to.lon, 5)}}],"costing":"auto","directions_type":"none"}"""
+        val t = try { get("https://valhalla1.openstreetmap.de/route?json=${URLEncoder.encode(q, "UTF-8")}").getJSONObject("trip") }
+            catch (e: HttpError) { throw if (runCatching { JSONObject(e.body).getInt("error_code") }.getOrNull() in setOf(170, 171, 442)) NoRoute() else e }
+        val s = t.getJSONObject("summary")
+        return Route(to, polyline6(t.getJSONArray("legs").getJSONObject(0).getString("shape")), s.getDouble("length") * 1000, s.getDouble("time"))
+    }
+
+    /** Google's packed line format with six decimals. Returns longitude, latitude pairs. */
+    fun polyline6(s: String): List<DoubleArray> {
+        val out = ArrayList<DoubleArray>(); var i = 0; var lat = 0; var lon = 0
+        fun next(): Int { var shift = 0; var v = 0; while (true) { val b = s[i++].code - 63; v = v or ((b and 31) shl shift); shift += 5; if (b < 32) break }; return if (v and 1 != 0) (v shr 1).inv() else v shr 1 }
+        while (i < s.length) { lat += next(); lon += next(); out += doubleArrayOf(lon / 1e6, lat / 1e6) }
+        return out
+    }
+
+    private suspend fun osrm(from: Location, to: Place): Route {
+        val o = try { get("https://$osrmHost/route/v1/driving/${f(from.longitude, 5)},${f(from.latitude, 5)};${f(to.lon, 5)},${f(to.lat, 5)}?overview=full&geometries=geojson") } catch (e: HttpError) { throw if ("NoRoute" in e.body || "NoSegment" in e.body) NoRoute() else e }
         // The router moves unreachable points to the nearest connected road, even on another continent.
         val ends = o.getJSONArray("waypoints")
-        check((0 until ends.length()).all { ends.getJSONObject(it).getDouble("distance") < 5000 }) { "unreachable" }
+        if (!(0 until ends.length()).all { ends.getJSONObject(it).getDouble("distance") < 5000 }) throw NoRoute()
         val r = o.getJSONArray("routes").getJSONObject(0)
         val c = r.getJSONObject("geometry").getJSONArray("coordinates")
         return Route(to, (0 until c.length()).map { c.getJSONArray(it).let { p -> doubleArrayOf(p.getDouble(0), p.getDouble(1)) } }, r.getDouble("distance"), r.getDouble("duration"))

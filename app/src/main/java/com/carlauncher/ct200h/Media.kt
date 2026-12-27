@@ -22,6 +22,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.util.Log
 import android.view.KeyEvent
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -45,7 +46,25 @@ class MediaListener : NotificationListenerService() {
     }
 }
 
+private const val QF_TRACK = "com.qf.action.BT.MUSIC.INFO" // one maker's Bluetooth app
 private const val AVRCP = "android.bluetooth.avrcp-controller.profile.action.TRACK_EVENT"
+
+/** Whether a package is a Bluetooth music app: "com.android.bluetooth", "com.syu.bt", "com.microntek.btmusic"... */
+fun isBluetoothApp(pkg: String) = "bluetooth" in pkg.lowercase() || pkg.lowercase().split('.').any { it == "bt" || it.startsWith("btmusic") || it == "a2dp" }
+
+/** Playing or not, from a signal that drops out for moments. Goes on at once and off only after [holdMs] of silence, unless the driver paused. */
+class Steady(private val holdMs: Long = 4000) {
+    private var heard = Long.MIN_VALUE / 2
+    private var deafUntil = Long.MIN_VALUE / 2
+    fun playing(signal: Boolean, now: Long): Boolean {
+        if (now < deafUntil) return false
+        if (signal) heard = now
+        return now - heard < holdMs
+    }
+    /** The driver pressed pause: believe that straight away, although the sound takes a moment to stop. */
+    fun paused(now: Long) { heard = Long.MIN_VALUE / 2; deafUntil = now + 2500 }
+    fun pressedPlay() { deafUntil = Long.MIN_VALUE / 2 }
+}
 
 class Media(private val context: Context) {
     private val msm = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
@@ -54,6 +73,11 @@ class Media(private val context: Context) {
     private var controller: MediaController? = null
     private var playback: PlaybackState? = null
     private var watching = false
+    private val steady = Steady()
+    private var lostAt = 0L          // when the last player disappeared; its track stays up for a while
+    private var blankSince = 0L      // when the player started sending empty track names
+    private var saidPlaying = false  // the Bluetooth session has reported "playing" at least once, so its state can be believed
+    private var ticks = 0
 
     var connected by mutableStateOf(false); private set
     var active by mutableStateOf(false); private set
@@ -89,25 +113,30 @@ class Media(private val context: Context) {
     // Players without a media session, including some Bluetooth music apps, announce tracks this way.
     private val announcements = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) {
-            if (controller != null) return
+            if (i.action == QF_TRACK) { track(i.getStringExtra("songName")?.takeIf { it != "Not Provided" }, i.getStringExtra("songSinger"), "Bluetooth"); return }
+            if (controller != null && title.isNotEmpty()) return
             val m = if (i.action == AVRCP) @Suppress("DEPRECATION") i.getParcelableExtra<MediaMetadata>("android.bluetooth.avrcp-controller.profile.extra.METADATA") else null
             if (i.action == AVRCP) source = "Bluetooth"
             if (m != null) { show(m); return }
-            (i.getStringExtra("track") ?: i.getStringExtra("title"))?.let { title = it; artist = i.getStringExtra("artist").orEmpty(); art = null; duration = 0; if (source.isEmpty()) source = "Music" }
-            if (i.hasExtra("playing")) playing = i.getBooleanExtra("playing", false)
+            (i.getStringExtra("track") ?: i.getStringExtra("title")).let { track(it, i.getStringExtra("artist"), source.ifEmpty { "Music" }) }
+            if (i.hasExtra("playing") && !i.getBooleanExtra("playing", true)) steady.paused(now())
+        }
+        private fun track(name: String?, by: String?, from: String) {
+            if (name.isNullOrBlank()) return
+            title = name.trim(); artist = by.orEmpty().trim(); art = null; duration = 0; source = from; blankSince = 0; lostAt = now()
         }
     }
 
     private val callback = object : MediaController.Callback() {
         override fun onMetadataChanged(m: MediaMetadata?) = show(m)
         override fun onPlaybackStateChanged(s: PlaybackState?) { showState(s); if (s?.state != PlaybackState.STATE_PLAYING) refresh() }
-        override fun onSessionDestroyed() { attach(null); refresh() }
+        override fun onSessionDestroyed() { lose(); refresh() }
     }
 
     fun start() {
         MediaListener.onConnected = { refresh() }
         ContextCompat.registerReceiver(context, announcements, IntentFilter().apply {
-            addAction(AVRCP); addAction("com.android.music.metachanged"); addAction("com.android.music.playstatechanged")
+            addAction(AVRCP); addAction(QF_TRACK); addAction("com.android.music.metachanged"); addAction("com.android.music.playstatechanged")
         }, ContextCompat.RECEIVER_EXPORTED)
         refresh(); tick()
     }
@@ -118,7 +147,7 @@ class Media(private val context: Context) {
         watching = false
         context.unregisterReceiver(announcements)
         watch(emptyList())
-        attach(null)
+        lose()
     }
 
     fun refresh() {
@@ -128,34 +157,50 @@ class Media(private val context: Context) {
             if (!watching) { msm.addOnActiveSessionsChangedListener(sessions, component); watching = true }
             pick(msm.getActiveSessions(component))
         }.isSuccess
-        if (!connected) { attach(null); watching = false }
+        if (!connected) { lose(); watching = false }
     }
 
     private fun pick(list: List<MediaController>?) {
         watch(list.orEmpty())
-        val best = list?.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
-            ?: list?.firstOrNull { it.sessionToken == controller?.sessionToken && it.hasTrack }
-            ?: list?.firstOrNull { it.hasTrack }
-        if (best?.sessionToken != controller?.sessionToken) attach(best)
+        val current = list?.firstOrNull { it.sessionToken == controller?.sessionToken }
+        val playingNow = list.orEmpty().filter { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+        // Staying with the current player matters: Bluetooth apps go blank or stopped for a moment between tracks.
+        val best = current?.takeIf { it in playingNow || playingNow.isEmpty() && (it.hasTrack || isBluetoothApp(it.packageName)) }
+            ?: playingNow.firstOrNull() ?: list?.firstOrNull { it.hasTrack } ?: list?.firstOrNull { isBluetoothApp(it.packageName) }
+        if (best == null) lose() else if (best.sessionToken != controller?.sessionToken) attach(best)
     }
 
     // Assistants and browsers keep empty sessions open; those are not music.
     private val MediaController.hasTrack get() = !metadata?.description?.title.isNullOrBlank()
 
-    private fun attach(c: MediaController?) {
-        controller?.unregisterCallback(callback)
-        controller = c
-        c?.registerCallback(callback)
-        active = c != null
-        source = c?.packageName?.let { p ->
-            if ("bluetooth" in p || p.endsWith(".bt")) "Bluetooth"
-            else runCatching { context.packageManager.run { getApplicationLabel(getApplicationInfo(p, 0)).toString() } }.getOrDefault(p.substringAfterLast('.'))
-        }.orEmpty()
-        show(c?.metadata); showState(c?.playbackState)
+    private fun now() = SystemClock.elapsedRealtime()
+
+    /** The player is gone. What it was playing stays on screen until [tick] is sure that the music has stopped. */
+    private fun lose() {
+        controller?.unregisterCallback(callback) ?: return
+        controller = null; playback = null; active = false; lostAt = now()
     }
 
+    private fun attach(c: MediaController) {
+        controller?.unregisterCallback(callback)
+        val back = title.isNotEmpty() && isBluetoothApp(c.packageName) && source == "Bluetooth" // the same phone again: keep its track until the new one arrives
+        controller = c; lostAt = 0; saidPlaying = false
+        c.registerCallback(callback)
+        active = true
+        source = c.packageName.let { p ->
+            if (isBluetoothApp(p)) "Bluetooth"
+            else runCatching { context.packageManager.run { getApplicationLabel(getApplicationInfo(p, 0)).toString() } }.getOrDefault(p.substringAfterLast('.'))
+        }
+        if (!back) clearTrack()
+        show(c.metadata); showState(c.playbackState)
+    }
+
+    private fun clearTrack() { title = ""; artist = ""; art = null; artUri = null; duration = 0; blankSince = 0 }
+
     private fun show(m: MediaMetadata?) {
-        title = m?.description?.title?.toString() ?: m?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty()
+        val name = (m?.description?.title?.toString() ?: m?.getString(MediaMetadata.METADATA_KEY_TITLE)).orEmpty()
+        if (name.isBlank() && title.isNotEmpty()) { if (blankSince == 0L) blankSince = now(); return } // tick() clears it if no name follows
+        title = name; blankSince = 0
         artist = m?.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: m?.description?.subtitle?.toString().orEmpty()
         duration = m?.getLong(MediaMetadata.METADATA_KEY_DURATION)?.coerceAtLeast(0) ?: 0
         val b: Bitmap? = m?.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART) ?: m?.getBitmap(MediaMetadata.METADATA_KEY_ART) ?: m?.description?.iconBitmap
@@ -170,18 +215,33 @@ class Media(private val context: Context) {
     }
 
     private fun showState(s: PlaybackState?) {
-        playback = s; playing = s?.state == PlaybackState.STATE_PLAYING; tick()
+        playback = s; if (s?.state == PlaybackState.STATE_PLAYING) saidPlaying = true; tick()
     }
 
-    fun tick() {
-        val s = playback
+    /** Called every second, and whenever the player reports something. */
+    fun update() { if (++ticks % 5 == 0) refresh(); tick() } // some units forget to announce new players
+
+    private fun tick() {
+        val s = playback; val t = now(); val c = controller
+        val bluetooth = source == "Bluetooth" || c == null && bluetoothAudio()
+        val sound = if (Speaker.speaking) playing else audio.isMusicActive // our own voice is not music
+        playing = when {
+            c != null && !isBluetoothApp(c.packageName) -> s?.state == PlaybackState.STATE_PLAYING
+            // Many Bluetooth apps never say that they are playing, or say it on and off. The sound itself settles it.
+            c != null -> steady.playing(s?.state == PlaybackState.STATE_PLAYING || !saidPlaying && sound, t)
+            else -> steady.playing(sound, t)
+        }
+        if (blankSince > 0 && t - blankSince > 10_000) clearTrack()
+        if (c == null) {
+            if (title.isNotEmpty() && t - lostAt > 10_000 && !(bluetooth && (playing || bluetoothAudio()))) clearTrack()
+            // No player at all: sound then most likely comes from the head unit's own Bluetooth or radio app.
+            if (title.isEmpty()) source = if (bluetoothAudio() || bluetooth && (playing || t - lostAt < 10_000)) "Bluetooth" else ""
+        }
         position = when {
             s == null -> 0
-            playing -> s.position + ((SystemClock.elapsedRealtime() - s.lastPositionUpdateTime) * s.playbackSpeed).toLong()
+            s.state == PlaybackState.STATE_PLAYING -> s.position + ((SystemClock.elapsedRealtime() - s.lastPositionUpdateTime) * s.playbackSpeed).toLong()
             else -> s.position
         }.coerceIn(0, if (duration > 0) duration else Long.MAX_VALUE)
-        // Sound with no session or track names: most likely the head unit's own Bluetooth or radio app.
-        if (controller == null && title.isEmpty()) { val on = audio.isMusicActive && !Speaker.speaking; playing = on; source = if (on && bluetoothAudio()) "Bluetooth" else "" }
         val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
         val v = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
         volume = Math.round(v * 100f / max)
@@ -196,7 +256,15 @@ class Media(private val context: Context) {
     fun resume() { if (!playing && !audio.isMusicActive) controller?.transportControls?.play() ?: key(KeyEvent.KEYCODE_MEDIA_PLAY) }
 
     // Without a session, media keys still reach most players and the head unit's own music app.
-    fun playPause() { val c = controller; if (c == null) key(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) else if (playing) c.transportControls.pause() else c.transportControls.play() }
+    fun playPause() {
+        val c = controller; val pause = playing
+        if (pause) steady.paused(now()) else steady.pressedPlay()
+        if (c == null) key(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
+        // A session that never tells its state can't be told apart from a paused one, so let it decide.
+        else if (isBluetoothApp(c.packageName) && !saidPlaying) { for (a in 0..1) c.dispatchMediaButtonEvent(KeyEvent(a, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)) }
+        else if (pause) c.transportControls.pause() else c.transportControls.play()
+        tick()
+    }
     fun next() { controller?.transportControls?.skipToNext() ?: key(KeyEvent.KEYCODE_MEDIA_NEXT) }
     fun previous() { controller?.transportControls?.skipToPrevious() ?: key(KeyEvent.KEYCODE_MEDIA_PREVIOUS) }
     fun seek(fraction: Float) { if (duration > 0) { controller?.transportControls?.seekTo((duration * fraction).toLong()) } }
@@ -211,10 +279,43 @@ class Media(private val context: Context) {
         audio.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
     }
 
+    /**
+     * Sets the level itself, as the mute button does. Asking Android to nudge the volume up or down is simpler,
+     * but many head units ignore that, so it is only the second choice.
+     */
     fun changeVolume(up: Boolean) {
-        runCatching { audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, if (up) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER, 0) }
+        val stream = AudioManager.STREAM_MUSIC
+        fun level() = audio.getStreamVolume(stream)
+        val before = level(); val max = audio.getStreamMaxVolume(stream)
+        val step = (max / 30).coerceAtLeast(1)
+        val want = if (up && before == 0 && beforeMute > 0) beforeMute else (before + if (up) step else -step).coerceIn(0, max)
+        if (want == before) return
+        volumeWay = "level"
+        runCatching { audio.setStreamVolume(stream, want, 0) }.onFailure { Log.w("CTLauncher", "Volume", it) }
         tick()
+        val mine = ++volumeAsks
+        main.postDelayed({ // some units apply it a moment later
+            if (mine == volumeAsks && level() == before) {
+                volumeWay = "nudge"
+                // With the unit's own volume bar showing, so there is always a way to change it.
+                runCatching { audio.adjustStreamVolume(stream, if (up) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER, AudioManager.FLAG_SHOW_UI) }
+                if (level() == before && HeadUnit.MAKERS.any { "microntek" in it && context.has(it) }) {
+                    volumeWay = "microntek"
+                    runCatching { context.sendBroadcast(Intent("com.microntek.VOLUME_SET").putExtra("type", if (up) "add" else "sub")) }
+                }
+            }
+            tick()
+        }, 200)
     }
+    private var volumeAsks = 0
+    private var volumeWay = "not used yet"
+
+    /** For the head unit report. */
+    fun report() = listOf(
+        "Players" to (runCatching { msm.getActiveSessions(component).joinToString { "${it.packageName} state ${it.playbackState?.state ?: "none"}${if (it.hasTrack) " with track" else ""}" } }.getOrNull()?.ifEmpty { "none" } ?: "no access"),
+        "Sound" to "music ${if (audio.isMusicActive) "active" else "silent"}, Bluetooth audio ${if (bluetoothAudio()) "connected" else "not reported"}",
+        "Volume" to "${audio.getStreamVolume(AudioManager.STREAM_MUSIC)} of ${audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)}${if (audio.isVolumeFixed) ", fixed" else ""}, changed by: $volumeWay",
+    )
 
     fun toggleMute() {
         runCatching {

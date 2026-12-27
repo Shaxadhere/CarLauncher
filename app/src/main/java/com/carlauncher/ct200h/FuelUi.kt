@@ -54,29 +54,26 @@ fun FuelChip(a: MainActivity, modifier: Modifier) {
 /** The Fuel tab of the quick card. */
 @Composable
 fun FuelTab(a: MainActivity) {
-    val f = a.app.fuel; val u = a.prefs.fuelUnit; val c = colour(f); val v = f.fraction ?: 0f
-    Column(Modifier.fillMaxSize().padding(horizontal = 8.dp), Arrangement.SpaceEvenly) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(112.dp).tap { a.overlay = Overlay.FUEL }, Alignment.Center) {
-                Canvas(Modifier.fillMaxSize().padding(8.dp)) {
-                    val s = Stroke(9.dp.toPx(), cap = StrokeCap.Round)
-                    drawArc(Color(0x55000000), 135f, 270f, false, style = s)
-                    if (v > 0) drawArc(c, 135f, 270f * v, false, style = s)
-                }
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Label(f.fraction?.let { "${(it * 100).roundToInt()}%" } ?: "--", 24, weight = FontWeight.Medium)
-                    Label(f.level?.let { u.volumeText(it) } ?: "Set level", 11, color = Muted)
-                }
+    val f = a.app.fuel; val c = colour(f); val v = f.fraction ?: 0f
+    Column(Modifier.fillMaxSize().padding(horizontal = 8.dp), Arrangement.SpaceEvenly, Alignment.CenterHorizontally) {
+        Box(Modifier.size(180.dp).tap { a.overlay = Overlay.FUEL }, Alignment.Center) {
+            Canvas(Modifier.fillMaxSize().padding(10.dp)) {
+                val s = Stroke(13.dp.toPx(), cap = StrokeCap.Round)
+                drawArc(Color(0x55000000), 135f, 270f, false, style = s)
+                if (v > 0) drawArc(c, 135f, 270f * v, false, style = s)
             }
-            Spacer(Modifier.width(16.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Column { Label("Range", 12, color = Muted); Label(f.range?.let { rounded(it, a.prefs.mph) } ?: "--", 22, weight = FontWeight.Medium) }
-                Column { Label(if (f.measured) "Average" else "Average (official)", 12, color = Muted); Label("${u.economyText(f.use)} ${u.short}", 22, weight = FontWeight.Medium) }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Label(f.fraction?.let { "${(it * 100).roundToInt()}%" } ?: "--", 38, weight = FontWeight.Medium)
+                Label(f.level?.let(::litres) ?: "Set level", 14, color = Muted)
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Chip("Add fuel", true) { a.overlay = Overlay.FUEL }
-            Chip("Stations", false) { a.overlay = Overlay.STATIONS }
+        Row {
+            Stat("Range", f.range?.let { rounded(it, a.prefs.mph) } ?: "--", Modifier.weight(1f))
+            Stat(if (f.measured) "Average" else "Average (official)", a.prefs.fuelUnit.economyText(f.use), Modifier.weight(1f))
+        }
+        Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp)) {
+            Chip("Add fuel", true, Modifier.weight(1f)) { a.overlay = Overlay.FUEL }
+            Chip("Stations", false, Modifier.weight(1f)) { a.overlay = Overlay.STATIONS }
         }
     }
 }
@@ -101,13 +98,13 @@ fun FuelSheet(a: MainActivity) = Sheet(a, "Fuel") {
             }
             val price = f.price; val per = if (p.mph) 1609.344 else 1000.0
             Row {
-                Stat(if (f.measured) "Average" else "Average (official)", "${u.economyText(f.use)} ${u.short}", Modifier.weight(1f))
-                Stat("In the tank", f.level?.let { "${u.volumeText(it)} of ${(p.tank / u.litres * 10).roundToInt() / 10.0}" } ?: "--", Modifier.weight(1f))
+                Stat(if (f.measured) "Average" else "Average (official)", "${u.economyText(f.use)}", Modifier.weight(1f))
+                Stat("In the tank", f.level?.let { "${litres(it)} of ${p.tank.roundToInt()}" } ?: "--", Modifier.weight(1f))
             }
             Spacer(Modifier.height(10.dp))
             Row {
                 Stat("Since last fill", rounded(f.since, p.mph), Modifier.weight(1f))
-                Stat("Best tank", f.tanks.minByOrNull { it.use }?.let { "${u.economyText(it.use)} ${u.short}" } ?: "--", Modifier.weight(1f))
+                Stat("Best tank", f.tanks.minByOrNull { it.use }?.let { "${u.economyText(it.use)}" } ?: "--", Modifier.weight(1f))
             }
             Spacer(Modifier.height(10.dp))
             Row {
@@ -126,16 +123,23 @@ fun FuelSheet(a: MainActivity) = Sheet(a, "Fuel") {
             val focus = androidx.compose.ui.platform.LocalFocusManager.current
             fun number(s: String) = s.trim().replace(',', '.').toDoubleOrNull()?.takeIf { it > 0 }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Field(amount, if (u.volume == "gal") "Gallons" else "Liters", Modifier.weight(1f), keyboard = KeyboardType.Decimal, next = true) { amount = it.take(7) }
+                Field(amount, "Liters", Modifier.weight(1f), keyboard = KeyboardType.Decimal, next = true) { amount = it.take(7) }
                 Field(cost, "Total paid", Modifier.weight(1f), keyboard = KeyboardType.Decimal, next = true) { cost = it.take(9) }
                 Field(odo, "Odometer", Modifier.weight(1.1f), keyboard = KeyboardType.Decimal) { odo = it.take(8) }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (n in FuelMath.amounts(p.tank)) Chip("$n L", number(amount) == n.toDouble(), Modifier.weight(1f)) {
+                    amount = "$n"; status = ""; focus.clearFocus()
+                    full = FuelMath.fills(f.level, n.toDouble(), p.tank) // or the gauge would jump to 100% after 10 litres
+                }
             }
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
                 Chip("Filled up", full) { full = true }; Chip("Part fill", !full) { full = false }
                 Spacer(Modifier.weight(1f))
                 Chip("Save fill", true) {
-                    val l = number(amount)?.times(u.litres)
+                    val l = number(amount)
                     status = when {
                         l == null -> "Enter how much fuel you put in"
                         l > p.tank * 1.1 -> "That is more than the tank holds"
@@ -156,10 +160,10 @@ fun FuelSheet(a: MainActivity) = Sheet(a, "Fuel") {
                 items(f.fills.asReversed()) { x ->
                     Row(Modifier.fillMaxWidth().height(46.dp), verticalAlignment = Alignment.CenterVertically) {
                         Label(day.format(Date(x.time)), 15, Modifier.width(74.dp), color = Muted)
-                        Label(u.volumeText(x.litres), 15, Modifier.weight(1f))
+                        Label(litres(x.litres), 15, Modifier.weight(1f))
                         Label(x.cost?.let(::money) ?: "", 15, Modifier.weight(1f))
                         val t = f.tanks.find { it.time == x.time }
-                        Label(t?.let { "${u.economyText(it.use)} ${u.short}" } ?: if (x.full) "Full" else "Part", 15, Modifier.weight(1.2f), color = if (t != null) Lime else Muted)
+                        Label(t?.let { "${u.economyText(it.use)}" } ?: if (x.full) "Full" else "Part", 15, Modifier.weight(1.2f), color = if (t != null) Lime else Muted)
                         if (asked === x) Chip("Delete?", false) { f.delete(x); asked = null } else IconBtn(Icons.Rounded.Delete, "Delete fill", tint = Muted, size = 20.dp) { asked = x }
                     }
                 }

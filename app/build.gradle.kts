@@ -15,8 +15,8 @@ android {
         applicationId = "com.carlauncher.ct200h"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 3
+        versionName = "1.2"
     }
     signingConfigs {
         if (signingFile.exists()) create("release") {

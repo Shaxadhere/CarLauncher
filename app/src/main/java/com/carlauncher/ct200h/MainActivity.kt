@@ -28,7 +28,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
 
-enum class Overlay { NONE, APPS, SETTINGS, SEARCH, PICK_SLOT, BOOKMARK, CAR, FUEL, STATIONS }
+enum class Overlay { NONE, APPS, SETTINGS, SEARCH, PICK_SLOT, BOOKMARK, CAR, FUEL, STATIONS, REPORT, DOCK }
 
 class MainActivity : ComponentActivity() {
     val app get() = application as CarApp
@@ -55,7 +55,9 @@ class MainActivity : ComponentActivity() {
     var route: Route?
         get() = app.routes.current
         set(v) = app.routes.set(v)
-    var greeting by mutableStateOf<String?>(null)
+    var greeting: String?
+        get() = app.greeting
+        set(v) { app.greeting = v }
     var searchText = ""                               // what the search panel opens with
     var editing by mutableStateOf<Bookmark?>(null)    // bookmark being created or changed
     var pickingPlace = false                          // search result goes to [editing] instead of a route
@@ -86,15 +88,15 @@ class MainActivity : ComponentActivity() {
         }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                launch { while (true) { now = System.currentTimeMillis(); if (!DriveService.running) app.driveTick(); media.tick(); links.tick(); delay(1000) } }
+                launch { while (true) { now = System.currentTimeMillis(); if (!DriveService.running) app.driveTick(); media.update(); links.tick(); delay(1000) } }
                 launch { weatherLoop() }
+                launch { while (true) { delay(20_000); if (links.online) completeRoute() } }
                 launch {
                     snapshotFlow { app.startedAt }.collect { at ->
                         if (at == 0L) return@collect
                         app.greeted()
                         if (SystemClock.elapsedRealtime() - at > 180_000) return@collect // opened long after starting
                         lifecycleScope.launch { if (prefs.resumeMusic) { delay(5000); media.resume() } }
-                        if (prefs.welcome) lifecycleScope.launch { greet() }
                     }
                 }
             }

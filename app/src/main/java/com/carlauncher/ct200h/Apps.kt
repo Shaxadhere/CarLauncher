@@ -71,26 +71,10 @@ class Apps(private val context: Context, private val scope: CoroutineScope, priv
         all.find { it.label.lowercase().split(' ', '-', '.').let { parts -> w in parts } || (' ' in w && w in it.label.lowercase()) }
     }
 
-    /** Pinned apps, or sensible ones until the user picks. */
-    fun pinned(): List<AppEntry> =
-        if (prefs.pinned.isNotEmpty()) prefs.pinned.mapNotNull(::byKey)
-        else (Slot.entries.mapNotNull(::forSlot) + all).distinctBy { it.key }.take(PIN_MAX)
-
-    fun togglePin(app: AppEntry) {
-        val cur = pinned().map { it.key }
-        when {
-            app.key in cur -> prefs.updatePinned(cur - app.key)
-            cur.size >= PIN_MAX -> prefs.updatePinned(cur.dropLast(1) + app.key)
-            else -> prefs.updatePinned(cur + app.key)
-        }
-    }
-
     fun launch(app: AppEntry) = context.open(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         .setComponent(ComponentName.unflattenFromString(app.key)))
 
     fun uninstall(app: AppEntry) = context.open(Intent(Intent.ACTION_DELETE, Uri.parse("package:${app.pkg}")))
-
-    companion object { const val PIN_MAX = 8 }
 }
 
 /** Starts the first intent the device can handle. Head unit firmware often lacks standard screens. */

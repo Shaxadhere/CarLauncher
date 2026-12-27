@@ -16,11 +16,21 @@ private fun MainActivity.fuelWarning(r: Route): String? {
     return if (prefs.sayFuel && r.meters > range * .9) "Your fuel may not last for this trip. You have about ${app.fuel.spoken(range)} left." else null
 }
 
+/** Loads the line for a destination that was set without one. */
+suspend fun MainActivity.completeRoute() {
+    val r = route?.takeIf { it.points.isEmpty() } ?: return
+    val from = drive.location ?: return
+    attempt { Net.route(from, r.place) }?.let { if (route === r) route = it }
+}
+
 /** Draws the route to a place. Returns a message when that is not possible. */
 suspend fun MainActivity.routeTo(place: Place, speakWarning: Boolean = true): String? {
     val from = drive.location ?: return "Waiting for GPS"
-    val r = attempt { Net.route(from, place) } ?: return if (links.online) "No driving route found" else "Routes need an internet connection"
+    val r = try { Net.route(from, place) } catch (e: CancellationException) { throw e } catch (_: NoRoute) { return "No road leads there" }
+        // The destination still counts: Start works without the line on the map, and the line is tried again later.
+        catch (_: Exception) { Route(place, emptyList(), place.metersTo(from).toDouble(), 0.0) }
     route = r; overlay = Overlay.NONE
+    if (r.points.isEmpty()) Toast.makeText(this, "Destination set. The route line couldn't load, but Start still works.", Toast.LENGTH_LONG).show()
     fuelWarning(r)?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show(); if (speakWarning) speaker.say(it) }
     return null
 }
@@ -48,12 +58,13 @@ suspend fun MainActivity.goToSpoken(spoken: String) {
     val name = saved?.name ?: place?.name
     val problem = if (place == null) (if (links.online) "I couldn't find $words" else "Voice search needs an internet connection") else routeTo(place, speakWarning = false)
     if (problem != null) { speaker.say(problem); searchText = words; overlay = Overlay.SEARCH; return }
-    speaker.say("Route to $name, ${((route?.seconds ?: 0.0) / 60).roundToInt().coerceAtLeast(1)} minutes. ${route?.let { fuelWarning(it) }.orEmpty()}")
+    speaker.say("${route?.takeIf { it.points.isNotEmpty() }?.let { "Route to $name, ${(it.seconds / 60).roundToInt().coerceAtLeast(1)} minutes." } ?: "Destination set to $name."} ${route?.let { fuelWarning(it) }.orEmpty()}")
     if (prefs.voiceStarts) { delay(if (route?.let { fuelWarning(it) } != null) 8000 else 3500); place?.let(::navigate) }
 }
 
 /** Greets the driver, waiting a little for the internet: hotspots connect some time after the car starts. */
-suspend fun MainActivity.greet(waitMs: Long = 40_000) {
+suspend fun CarApp.greet(waitMs: Long = 40_000, settleMs: Long = 0) {
+    val begun = SystemClock.elapsedRealtime()
     val until = SystemClock.elapsedRealtime() + waitMs
     var w: Weather? = null; var city: String? = null; var place: String? = null
     while (true) {
@@ -71,7 +82,9 @@ suspend fun MainActivity.greet(waitMs: Long = 40_000) {
         val d = it.description
         "${city?.let { c -> "$c weather" } ?: "The weather"} is $t degrees ${if ("rain" in d && d != "raining" || d == "thunderstorms") "with" else "and"} $d."
     }
-    val text = listOfNotNull("Welcome ${prefs.name}.", sentence, place?.let { "You are $it." }, if (app.fuel.low && prefs.sayFuel) "Fuel is low, about ${app.fuel.spoken(app.fuel.range!!)} left." else null, "Enjoy your ride.").joinToString(" ")
+    val text = listOfNotNull("Welcome ${prefs.name}.", sentence, place?.let { "You are $it." }, if (fuel.low && prefs.sayFuel) "Fuel is low, about ${fuel.spoken(fuel.range!!)} left." else null, "Enjoy your ride.").joinToString(" ")
+    // Head units keep the amplifier muted for the first seconds after a start.
+    delay((begun + settleMs - SystemClock.elapsedRealtime()).coerceAtLeast(0))
     greeting = text
     if (prefs.speak) speaker.say(text)
 }

@@ -10,7 +10,7 @@ class FuelTest {
 
     @Test fun nothingMeasuredUntilTwoFullTanks() {
         assertTrue(FuelMath.tanks(listOf(fill(40.0, 700.0))).isEmpty())
-        assertEquals(42.0, FuelUnit.MPG_US.economy(FuelMath.use(emptyList())), 1e-6)
+        assertEquals(5.6, FuelUnit.L_100.economy(FuelMath.use(emptyList())), .01)
         val one = FuelMath.tanks(listOf(fill(40.0, 9.0), fill(30.0, 600.0)))
         assertEquals(5.0, l100(one.single()), 1e-6)
     }
@@ -41,9 +41,13 @@ class FuelTest {
         val (rest, back) = FuelMath.without(listOf(a, b, c), c); assertEquals(2, rest.size); assertEquals(300_000.0, back, 1e-6)
     }
 
+    @Test fun suggestedAmounts() {
+        assertEquals(listOf(10, 15, 20, 25, 30), FuelMath.amounts(45f)); assertEquals(listOf(10, 15, 20), FuelMath.amounts(20f))
+        assertFalse(FuelMath.fills(10.0, 10.0, 45f)); assertFalse(FuelMath.fills(null, 30.0, 45f)); assertTrue(FuelMath.fills(30.0, 15.0, 45f))
+    }
+
     @Test fun units() {
         val use = 5.6e-5 // 5.6 L/100 km
-        assertEquals(42.0, FuelUnit.MPG_US.economy(use), .01); assertEquals(50.44, FuelUnit.MPG_UK.economy(use), .01)
         assertEquals(17.86, FuelUnit.KM_L.economy(use), .01); assertEquals(5.6, FuelUnit.L_100.economy(use), 1e-9)
     }
 }

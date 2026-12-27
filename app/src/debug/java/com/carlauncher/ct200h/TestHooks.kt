@@ -12,6 +12,9 @@ import kotlinx.coroutines.launch
 /** Debug builds only. Extras: say "text" | parked minutes | second true (another player starts). */
 class TestHooks : BroadcastReceiver() {
     override fun onReceive(c: Context, i: Intent) {
+        i.getStringExtra("home")?.split(',')?.let { (la, lo) -> (c.applicationContext as CarApp).bookmarks.save(Bookmark("HOME", "Home", Mark.HOME, Place("Home", "Test street", la.toDouble(), lo.toDouble()))) }
+        i.getIntExtra("accoff", -1).takeIf { it >= 0 }?.let { m -> c.getSharedPreferences("power", 0).edit().putLong("accOff", android.os.SystemClock.elapsedRealtime() - m * 60_000L).commit() }
+        i.getStringExtra("osrm")?.let { Net.osrmHost = it }
         i.getStringExtra("say")?.let { t -> MainActivity.current?.get()?.run { lifecycleScope.launch { goToSpoken(t) } } }
         i.getIntExtra("parked", -1).takeIf { it >= 0 }?.let { m -> (c.applicationContext as CarApp).check(m * 60_000L) }
         i.getIntExtra("backdate", -1).takeIf { it >= 0 }?.let { m -> // pretend the unit was last on m minutes ago; reboot straight after

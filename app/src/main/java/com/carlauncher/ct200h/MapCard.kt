@@ -151,8 +151,8 @@ fun MapCard(a: MainActivity, modifier: Modifier) = Box(modifier.fillMaxWidth().c
             Row(Modifier.fillMaxWidth().background(Color(0xF0222222), CircleShape).padding(start = 18.dp, end = 5.dp, top = 5.dp, bottom = 5.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     val min = (r.seconds / 60).roundToInt()
-                    Label(if (min >= 60) "${min / 60} h ${min % 60} min" else "$min min", 15, weight = FontWeight.Medium)
-                    Label(distance(r.meters.toFloat(), a.prefs.mph), 11, color = Muted)
+                    Label(if (r.points.isEmpty()) "Destination set" else if (min >= 60) "${min / 60} h ${min % 60} min" else "$min min", 15, weight = FontWeight.Medium)
+                    Label(distance(r.meters.toFloat(), a.prefs.mph) + if (r.points.isEmpty()) " in a straight line" else "", 11, color = Muted)
                 }
                 IconBtn(Icons.Rounded.Close, "Clear route", tint = Muted) { a.route = null }
                 Box(Modifier.height(42.dp).background(Lime, CircleShape).tap { a.navigate(r.place) }.padding(horizontal = 20.dp), Alignment.Center) { Label("Start", 14, color = Ink, weight = FontWeight.SemiBold) }

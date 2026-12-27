@@ -10,20 +10,15 @@ import org.json.JSONObject
 import java.util.Locale
 import kotlin.math.roundToInt
 
-enum class FuelUnit(val label: String, val litres: Double, val volume: String) {
-    MPG_US("US mpg", 3.785412, "gal"), MPG_UK("UK mpg", 1.0, "L"), KM_L("km/L", 1.0, "L"), L_100("L/100 km", 1.0, "L");
+enum class FuelUnit(val label: String) {
+    KM_L("km/L"), L_100("L/100 km");
 
     /** [use] is litres per metre. */
-    fun economy(use: Double) = when (this) {
-        MPG_US -> 3.785412 / 1609.344 / use
-        MPG_UK -> 4.54609 / 1609.344 / use
-        KM_L -> 0.001 / use
-        L_100 -> use * 100_000
-    }
-    val short get() = if (this == MPG_US || this == MPG_UK) "mpg" else label
-    fun economyText(use: Double) = String.format(Locale.getDefault(), "%.1f", economy(use))
-    fun volumeText(l: Double) = String.format(Locale.getDefault(), "%.1f %s", l / litres, volume)
+    fun economy(use: Double) = if (this == KM_L) 0.001 / use else use * 100_000
+    fun economyText(use: Double) = String.format(Locale.getDefault(), "%.1f %s", economy(use), label)
 }
+
+fun litres(l: Double): String = String.format(Locale.getDefault(), "%.1f L", l)
 
 /** One visit to the pump. [meters] is the GPS distance since the visit before; [odometer] (metres) is what the driver typed in, if anything. */
 class Fill(val time: Long, val litres: Double, val cost: Double?, val full: Boolean, val meters: Double, val odometer: Double?)
@@ -33,7 +28,7 @@ class Tank(val time: Long, val meters: Double, val litres: Double) { val use get
 
 /** No Android code, so the sums can be unit tested. */
 object FuelMath {
-    /** 42 mpg, the car's official combined figure, until there are two full tanks to measure. */
+    /** 5.6 L/100 km, the car's official combined figure, until there are two full tanks to measure. */
     const val OFFICIAL_USE = 3.785412 / (42 * 1609.344)
     private val PLAUSIBLE = 2.5e-5..20e-5 // 2.5 to 20 L/100 km; anything else means distance or a fill was missed
 
@@ -48,6 +43,11 @@ object FuelMath {
             start = f; m = 0.0; l = 0.0
         }
     }
+
+    /** Amounts offered when adding fuel. */
+    fun amounts(tank: Float) = listOf(10, 15, 20, 25, 30).filter { it <= tank }
+    /** Whether [added] litres on top of [level] about fills the tank. */
+    fun fills(level: Double?, added: Double, tank: Float) = added >= tank * .95 || level != null && level + added >= tank * .95
 
     /** Average over the last five tanks, so it follows the seasons and the driver. */
     fun use(tanks: List<Tank>) = tanks.takeLast(5).let { t -> if (t.isEmpty()) OFFICIAL_USE else t.sumOf { it.litres } / t.sumOf { it.meters } }
